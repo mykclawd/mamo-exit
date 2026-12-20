@@ -1,0 +1,10 @@
+Security audit, round 3 (fix review): https://github.com/mykclawd/mamo-exit at commit 9c5ad7780717fab60f52f4d215b8d5466b123616
+In scope: src/MamoExit.sol (Solidity 0.8.28, Base). Tests for context: test/MamoExit.t.sol (29 Base fork tests). Prior rounds: LeftClaw job 1329 (commit dc31d07) and job 1330 (commit 9a98fe2); reports in audits/round1-report-job1329.md and audits/round2-report-job1330.md.
+Changes since round 2:
+- R2 M-1: orderLive returns 0 when MUSDC.accrualBlockTimestamp() == block.timestamp, so a fill can't happen in a block where the Moonwell market was already touched (drain-fill-restore). NatSpec now says the cash check is point-in-time.
+- R2 M-2: owner-settable cashDust (default 1e6 = $1, max $100). orderLive and approveMakerOrder compare getCash() > cashDust; approveMakerOrder redeems real cash (non-fatal payout) before listing.
+- R2 L-1: _checkRoute requires desc.flags & ~0x200 == 0 (0x200 is what the Kyber API emits for this pair), banning _SIMPLE_SWAP, _PARTIAL_FILL, fee and approve-fund modes.
+- R2 L-3: sellViaRouter only redeems when cash > cashDust, and reverts BadParam if the balance is then below mIn so automation rebuilds the route.
+Accepted, unchanged: R2 L-2 (fill-time floor uses exchangeRateStored; staleness = supply APR x idle time; we did not add a view-projected rate), L-4 (operator may revoke/cancel any order; treated as a safety action), L-5 (cap accounting), informational items.
+Operational note: router sales will be run in small chunks (~$2.5K claim) each clearing floorBps=8800, so no dollar of claim sells below 88c.
+Please verify the round-2 fixes, check that the accrualBlockTimestamp guard cannot be bypassed (e.g. Moonwell paths that move cash without accruing, or DSLO batch fills), and look for regressions.
