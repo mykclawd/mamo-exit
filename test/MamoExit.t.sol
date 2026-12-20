@@ -92,6 +92,27 @@ contract MamoExitForkTest is Test {
         o.predicate = exit.predicateFor(salt);
     }
 
+    function _nextBlock() internal {
+        vm.roll(block.number + 1);
+        vm.warp(block.timestamp + 2);
+    }
+
+    function _fillSameBlock(IDSLO.Order memory o, uint256 takingAmount) internal returns (bool ok) {
+        vm.prank(DSLO.owner());
+        DSLO.updateDSOrderSigner(kyberOp);
+        uint32 exp = uint32(block.timestamp + 300);
+        IDSLOFull.FillOrderParams memory params =
+            IDSLOFull.FillOrderParams(o, IDSLOFull.Signature("", _opSig(o, exp)), exp, makeAddr("taker"), "");
+        address taker = makeAddr("taker");
+        deal(address(USDC), taker, 200_000e6);
+        vm.startPrank(taker);
+        USDC.approve(address(DSLO), type(uint256).max);
+        (ok,) = address(DSLO).call(
+            abi.encodeWithSelector(IDSLOFull.fillOrderTo.selector, params, IDSLOFull.AmountData(0, takingAmount, 0), address(0))
+        );
+        vm.stopPrank();
+    }
+
     function _opSig(IDSLO.Order memory o, uint32 exp) internal view returns (bytes memory) {
         bytes32 h = IDSLO(address(DSLO)).hashOrder(o);
         (uint8 v, bytes32 r, bytes32 s_) = vm.sign(kyberOpKey, DSLO.hashDSOrder(IDSLOFull.DSOrder(h, exp)));
@@ -102,6 +123,7 @@ contract MamoExitForkTest is Test {
         // Stand in for Kyber's off-chain co-signer (maker tests only; real routes need the real one).
         vm.prank(DSLO.owner());
         DSLO.updateDSOrderSigner(kyberOp);
+        _nextBlock(); // fills are refused in a block that already touched the Moonwell market
         uint32 exp = uint32(block.timestamp + 300);
         IDSLOFull.FillOrderParams memory params =
             IDSLOFull.FillOrderParams(o, IDSLOFull.Signature("", _opSig(o, exp)), exp, makeAddr("taker"), "");
@@ -368,9 +390,60 @@ contract MamoExitForkTest is Test {
         exit.revokeMakerOrder(o);
     }
 
+    function test_r2_M1_noFillInBlockThatTouchedMarket() public {
+        // Round-2 M-1: a taker can't drain cash, fill, and restore it in one transaction/block.
+        IDSLO.Order memory a = _order(30, _mForClaim(5_000e6), 4_750e6);
+        vm.prank(operator);
+        exit.approveMakerOrder(a, block.timestamp + 1 days);
+        _nextBlock();
+        (bool ok,) = address(MUSDC).call(abi.encodeWithSignature("accrueInterest()"));
+        require(ok);
+        assertFalse(_fillSameBlock(a, 100e6)); // market touched earlier in this block
+        assertTrue(_fill(a, 100e6)); // next block, untouched: fills
+    }
+
+    function test_r2_M2_dustDoesNotBlockMakerPath() public {
+        // Round-2 M-2: dust cash (<= cashDust) must not switch off listings or fills.
+        _repay(500_000); // $0.50 of real cash
+        assertGt(MUSDC.getCash(), 0);
+        IDSLO.Order memory a = _order(31, _mForClaim(5_000e6), 4_750e6);
+        vm.prank(operator);
+        exit.approveMakerOrder(a, block.timestamp + 1 days);
+        assertTrue(_fill(a, 100e6));
+    }
+
+    function test_r2_M2_realCashRedeemedBeforeListing() public {
+        _repay(2_000e6);
+        uint256 before = USDC.balanceOf(OWNER);
+        IDSLO.Order memory a = _order(32, _mForClaim(5_000e6), 4_750e6);
+        vm.prank(operator);
+        exit.approveMakerOrder(a, block.timestamp + 1 days);
+        assertGe(USDC.balanceOf(OWNER) - before, 1_999e6); // cash taken at par first
+        assertLe(MUSDC.getCash(), exit.cashDust());
+    }
+
+    function test_r2_L1_simpleSwapFlagRejected() public {
+        uint256 mIn = _mForClaim(10_000e6);
+        (, bytes memory data) = _build(mIn, address(exit));
+        IKyberRouter.SwapExecutionParams memory q = _decode(data);
+        q.desc.flags = q.desc.flags | 0x20;
+        vm.prank(operator);
+        vm.expectRevert(abi.encodeWithSelector(MamoExit.BadRoute.selector, "flags"));
+        exit.sellViaRouter(mIn, 0, block.timestamp + 60, _encode(q));
+    }
+
+    function test_r2_L3_cashRedeemedThenShortBalanceFailsClearly() public {
+        uint256 bal = MUSDC.balanceOf(address(exit));
+        (, bytes memory data) = _build(bal, address(exit)); // full-balance route
+        _repay(2_000e6);
+        vm.prank(operator);
+        vm.expectRevert(MamoExit.BadParam.selector);
+        exit.sellViaRouter(bal, 0, block.timestamp + 60, data);
+    }
+
     // ---------------- redeem path ----------------
     function test_redeemAvailable() public {
-        assertEq(exit.redeemAvailable(), 0);
+        exit.redeemAvailable(); // clear any live dust cash first
         _repay(5_000e6);
         uint256 cash = MUSDC.getCash();
         uint256 before = USDC.balanceOf(OWNER);

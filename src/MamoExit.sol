@@ -34,6 +34,7 @@ interface IMToken is IERC20 {
     function exchangeRateStored() external view returns (uint256);
     function getCash() external view returns (uint256);
     function redeemUnderlying(uint256) external returns (uint256);
+    function accrualBlockTimestamp() external view returns (uint256);
 }
 
 interface IDSLO {
@@ -100,6 +101,8 @@ contract MamoExit {
     uint256 private constant BPS = 10_000;
     uint256 private constant FEE_UNITS = 100_000; // DSLO fee precision
     uint32 private constant MAX_FEE_UNITS_CAP = 1_000; // owner can never allow more than a 1% maker fee
+    uint256 private constant ALLOWED_ROUTE_FLAGS = 0x200; // only the tracking bit the Kyber API sets; bans _SIMPLE_SWAP etc.
+    uint256 private constant MAX_CASH_DUST = 100e6; // owner can't treat more than $100 of market cash as dust
     bytes4 private constant EIP1271_MAGIC = 0x1626ba7e;
     bytes4 private constant EIP1271_INVALID = 0xffffffff;
 
@@ -123,6 +126,7 @@ contract MamoExit {
     uint32 public maxOrderLife; // max seconds a maker order stays fillable
     uint256 public opDailyCap; // max underlying claim (USDC, 6dp) the operator may sell or list per UTC day
     address public kyberFeeRecipient; // only fee recipient a maker order may name
+    uint256 public cashDust; // market cash at or below this is ignored by the maker path (anti-grief)
     mapping(address => bool) public routerExecutor; // allowed Kyber executors (callTarget / srcReceiver)
 
     // ---- operator accounting ----
@@ -148,6 +152,7 @@ contract MamoExit {
     event KyberFeeRecipientSet(address v);
     event RouterExecutorSet(address executor, bool allowed);
     event OrderEpochBumped(uint64 epoch);
+    event CashDustSet(uint256 v);
     event Sold(uint256 mUsdcSpent, uint256 claimUsdc, uint256 usdcReceived);
     event Redeemed(uint256 usdcRedeemed);
     event PayoutDeferred(uint256 amount);
@@ -208,6 +213,7 @@ contract MamoExit {
         maxOrderLife = 7 days;
         opDailyCap = _opDailyCap;
         kyberFeeRecipient = _kyberFeeRecipient;
+        cashDust = 1e6; // $1
         if (_executor != address(0)) routerExecutor[_executor] = true;
         emit OwnershipTransferred(address(0), _owner);
         emit OperatorSet(_operator);
@@ -216,6 +222,7 @@ contract MamoExit {
         emit MaxOrderLifeSet(7 days);
         emit OpDailyCapSet(_opDailyCap);
         emit KyberFeeRecipientSet(_kyberFeeRecipient);
+        emit CashDustSet(1e6);
         if (_executor != address(0)) emit RouterExecutorSet(_executor, true);
     }
 
@@ -234,12 +241,17 @@ contract MamoExit {
 
     /// @notice DSLO predicate target: 1 if the maker order with `salt` may be filled right now.
     ///         DSLO evaluates the predicate on every fill, so this is re-checked for partial fills too.
+    /// @dev    The cash check is point-in-time. To stop a taker from emptying cash before the fill and
+    ///         restoring it in the fill callback, fills are refused in any block where the Moonwell market
+    ///         was already touched (every mint/redeem/borrow/repay accrues first and stamps the block).
+    ///         The floor uses the stored rate (this runs under staticcall); its staleness is bounded by
+    ///         the time since the market's last accrual, i.e. supply APR x idle time.
     function orderLive(uint256 salt) public view returns (uint256) {
         MakerOrder memory m = makerOrders[salt];
         if (m.hash == bytes32(0) || paused || m.epoch != orderEpoch || block.timestamp > m.expiry) return 0;
-        // If Moonwell has cash, mUSDC is redeemable at par: never sell it below par then.
-        if (MUSDC.getCash() != 0) return 0;
-        // Floor re-checked against the current rate and current floor.
+        if (MUSDC.accrualBlockTimestamp() == block.timestamp) return 0;
+        // If Moonwell has real cash, mUSDC is redeemable at par: never sell it below par then.
+        if (MUSDC.getCash() > cashDust) return 0;
         uint256 claim = uint256(m.making) * MUSDC.exchangeRateStored() / 1e18;
         if (uint256(m.taking) * BPS < claim * floorBps) return 0;
         return 1;
@@ -268,7 +280,8 @@ contract MamoExit {
         nonReentrant
     {
         if (block.timestamp > deadline) revert Expired();
-        _redeemAvailable(true);
+        if (MUSDC.getCash() > cashDust) _redeemAvailable(true);
+        if (MUSDC.balanceOf(address(this)) < mIn) revert BadParam(); // cash was redeemed; rebuild the route
         _checkRoute(mIn, routerData);
 
         uint256 rate = MUSDC.exchangeRateCurrent();
@@ -307,6 +320,7 @@ contract MamoExit {
         if (d.feeReceivers.length != 0 || d.feeAmounts.length != 0) revert BadRoute("fees");
         if (d.dstReceiver != address(this)) revert BadRoute("dstReceiver");
         if (d.permit.length != 0) revert BadRoute("permit");
+        if (d.flags & ~ALLOWED_ROUTE_FLAGS != 0) revert BadRoute("flags"); // no _SIMPLE_SWAP / fee / partial modes
     }
 
     // ------------------------------------------------------------------
@@ -355,7 +369,8 @@ contract MamoExit {
             if (feeUnits > maxMakerFeeUnits) revert BadOrder("fee");
         }
 
-        if (MUSDC.getCash() != 0) revert BadOrder("cashAvailable");
+        if (MUSDC.getCash() > cashDust) _redeemAvailable(false);
+        if (MUSDC.getCash() > cashDust) revert BadOrder("cashAvailable");
         uint256 rate = MUSDC.exchangeRateCurrent();
         uint256 claim = o.makingAmount * rate / 1e18;
         if (claim == 0 || o.takingAmount * BPS < claim * floorBps) revert BadOrder("belowFloor");
@@ -483,6 +498,12 @@ contract MamoExit {
     function setOpDailyCap(uint256 v) external onlyOwner {
         opDailyCap = v;
         emit OpDailyCapSet(v);
+    }
+
+    function setCashDust(uint256 v) external onlyOwner {
+        if (v > MAX_CASH_DUST) revert BadParam();
+        cashDust = v;
+        emit CashDustSet(v);
     }
 
     function setKyberFeeRecipient(address v) external onlyOwner {
