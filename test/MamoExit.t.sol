@@ -38,7 +38,15 @@ contract MamoExitForkTest is Test {
 
     function setUp() public {
         vm.createSelectFork(vm.envString("BASE_RPC"));
-        exit = new MamoExit(OWNER, operator, 8800, 100_000e6, EXECUTOR, KYBER_FEE);
+        address deployed = vm.envOr("DEPLOYED", address(0));
+        if (deployed != address(0)) {
+            exit = MamoExit(payable(deployed)); // run the suite against the live deployment
+            operator = exit.operator();
+            vm.prank(OWNER);
+            exit.setOpDailyCap(100_000e6); // match the suite's assumption (fork-only)
+        } else {
+            exit = new MamoExit(OWNER, operator, 8800, 100_000e6, EXECUTOR, KYBER_FEE);
+        }
         uint256 bal = MUSDC.balanceOf(address(STRAT));
         vm.prank(OWNER);
         STRAT.recoverERC20(address(MUSDC), address(exit), bal);
